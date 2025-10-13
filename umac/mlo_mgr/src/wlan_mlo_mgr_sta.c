@@ -36,6 +36,11 @@
 #include <wlan_scan_api.h>
 
 #ifdef WLAN_FEATURE_11BE_MLO
+static QDF_STATUS mlo_disconnect_req(struct wlan_objmgr_vdev *vdev,
+				     enum wlan_cm_source source,
+				     enum wlan_reason_code reason_code,
+				     struct qdf_mac_addr *bssid,
+				     bool validate_req);
 
 void
 mlo_allocate_and_copy_ies(struct wlan_cm_connect_req *target,
@@ -755,8 +760,11 @@ mlo_prepare_and_send_connect(struct wlan_objmgr_vdev *vdev,
 		  QDF_MAC_ADDR_REF(link_info.link_addr.bytes),
 		  wlan_vdev_get_id(vdev));
 
-	qdf_mem_copy(&req, sta_ctx->copied_conn_req,
-		     sizeof(struct wlan_cm_connect_req));
+	if (sta_ctx->copied_conn_req)
+		qdf_mem_copy(&req, sta_ctx->copied_conn_req,
+			     sizeof(struct wlan_cm_connect_req));
+	else
+		mlo_err("Invalid copied_conn_req");
 
 	mlo_update_connect_req_chan_info(&req);
 
@@ -771,7 +779,9 @@ mlo_prepare_and_send_connect(struct wlan_objmgr_vdev *vdev,
 	req.ssid.length = ssid.length;
 	qdf_mem_copy(&req.ssid.ssid, &ssid.ssid, ssid.length);
 
-	mlo_allocate_and_copy_ies(&req, sta_ctx->copied_conn_req);
+	if (sta_ctx->copied_conn_req)
+		mlo_allocate_and_copy_ies(&req, sta_ctx->copied_conn_req);
+
 	if (!req.assoc_ie.ptr)
 		mlo_err("Failed to allocate assoc IEs");
 
@@ -987,11 +997,17 @@ static QDF_STATUS ml_activate_pend_disconn_req_cb(struct scheduler_msg *msg)
 
 	mlo_dev_ctx = vdev->mlo_dev_ctx;
 	sta_ctx = mlo_dev_ctx->sta_ctx;
-	mlo_disconnect(vdev, sta_ctx->disconn_req->source,
-		       sta_ctx->disconn_req->reason_code,
-		       &sta_ctx->disconn_req->bssid);
+	if (!sta_ctx || !sta_ctx->disconn_req)
+		goto release_ref;
+
+	mlo_disconnect_req(vdev, sta_ctx->disconn_req->source,
+			   sta_ctx->disconn_req->reason_code,
+			   &sta_ctx->disconn_req->bssid, false);
+
 	qdf_mem_free(sta_ctx->disconn_req);
 	sta_ctx->disconn_req = NULL;
+
+release_ref:
 	wlan_objmgr_vdev_release_ref(vdev, WLAN_MLO_MGR_ID);
 
 	return QDF_STATUS_SUCCESS;
@@ -1118,6 +1134,7 @@ void mlo_sta_link_connect_notify(struct wlan_objmgr_vdev *vdev,
 {
 	struct wlan_mlo_dev_context *mlo_dev_ctx = vdev->mlo_dev_ctx;
 	struct wlan_mlo_sta *sta_ctx = NULL;
+	struct wlan_objmgr_vdev *assoc_vdev;
 
 	if (mlo_dev_ctx) {
 		sta_ctx = mlo_dev_ctx->sta_ctx;
@@ -1130,6 +1147,16 @@ void mlo_sta_link_connect_notify(struct wlan_objmgr_vdev *vdev,
 		mlo_debug("Handle pending disocnnect for vdev %d",
 			  wlan_vdev_get_id(vdev));
 		mlo_handle_pending_disconnect(vdev);
+		return;
+	}
+
+	assoc_vdev = mlo_get_assoc_link_vdev(vdev->mlo_dev_ctx);
+	if (assoc_vdev && QDF_IS_STATUS_SUCCESS(rsp->connect_status) &&
+	    !wlan_cm_is_vdev_connected(assoc_vdev)) {
+		mlo_debug("Handle pending disconnect for vdev %d",
+			  wlan_vdev_get_id(vdev));
+		if (assoc_vdev != vdev)
+			mlo_handle_pending_disconnect(vdev);
 		return;
 	}
 
@@ -1220,10 +1247,11 @@ mlo_send_link_disconnect_sync(struct wlan_mlo_dev_context *mlo_dev_ctx,
 	return QDF_STATUS_SUCCESS;
 }
 
-QDF_STATUS mlo_disconnect(struct wlan_objmgr_vdev *vdev,
-			  enum wlan_cm_source source,
-			  enum wlan_reason_code reason_code,
-			  struct qdf_mac_addr *bssid)
+static QDF_STATUS mlo_disconnect_req(struct wlan_objmgr_vdev *vdev,
+				     enum wlan_cm_source source,
+				     enum wlan_reason_code reason_code,
+				     struct qdf_mac_addr *bssid,
+				     bool validate_req)
 {
 	struct wlan_mlo_dev_context *mlo_dev_ctx = NULL;
 	struct wlan_mlo_sta *sta_ctx = NULL;
@@ -1244,13 +1272,16 @@ QDF_STATUS mlo_disconnect(struct wlan_objmgr_vdev *vdev,
 			sta_ctx->connect_req = NULL;
 		}
 
-		status = mlo_validate_disconn_req(vdev, source,
-						  reason_code, bssid);
-		if (QDF_IS_STATUS_ERROR(status)) {
-			mlo_debug("Connect in progress, deferring disconnect");
-			mlo_dev_lock_release(mlo_dev_ctx);
-			return status;
+		if (validate_req) {
+			status = mlo_validate_disconn_req(vdev, source,
+							  reason_code, bssid);
+			if (QDF_IS_STATUS_ERROR(status)) {
+				mlo_debug("Connect in progress, deferring disconnect");
+				mlo_dev_lock_release(mlo_dev_ctx);
+				return status;
+			}
 		}
+
 		mlo_dev_lock_release(mlo_dev_ctx);
 
 		status = mlo_send_link_disconnect(vdev, source,
@@ -1266,6 +1297,14 @@ QDF_STATUS mlo_disconnect(struct wlan_objmgr_vdev *vdev,
 		mlo_free_copied_conn_req(sta_ctx);
 
 	return status;
+}
+
+QDF_STATUS mlo_disconnect(struct wlan_objmgr_vdev *vdev,
+			  enum wlan_cm_source source,
+			  enum wlan_reason_code reason_code,
+			  struct qdf_mac_addr *bssid)
+{
+	return mlo_disconnect_req(vdev, source, reason_code, bssid, true);
 }
 
 QDF_STATUS mlo_sync_disconnect(struct wlan_objmgr_vdev *vdev,
